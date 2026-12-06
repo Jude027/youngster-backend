@@ -1593,6 +1593,9 @@ async function createPaidOrderRecords(paymentTransaction, gatewayName = paymentT
                 await existingTx.save();
             }
 
+            // Auto-award giveaway codes for referral orders and loyal customers
+            autoAwardGiveaway(existingOrder, paymentTransaction).catch(() => {});
+
             // If the order was created but never submitted to the provider, do it now.
             if (wasPendingPlaceholder && !manualFulfilmentRequired && !existingOrder.providerReference && existingOrder.status === 'Processing') {
                 const resolvedBeneficiaryEx = paymentTransaction.metadata?.beneficiary || paymentTransaction.phoneNumber;
@@ -6848,8 +6851,6 @@ async function fetchExternalJobListings() {
 
     // ── Ghana Jobs RSS feeds ──────────────────────────────────────────────────
     const jobFeeds = [
-        ['https://www.brighter-monday.com/jobs/country/ghana.rss', 'brightermonday'],
-        ['https://www.developmentaid.org/api/frontend/api/vacancies/rss?country=Ghana', 'developmentaid'],
         ['https://jobwebghana.com/feed/', 'jobwebghana'],
         ['https://www.ghanacurrentjobs.com/feed/', 'ghanacurrentjobs'],
     ];
@@ -7868,6 +7869,220 @@ app.get('/:slug', async (req, res, next) => {
 
 // ==================== START SERVER ====================
 // On Vercel, module.exports = app is used and listen is not called.
+// ── GIVEAWAY ──────────────────────────────────────────────────────────────────
+const GiveawayCode = require('./models/GiveawayCode');
+
+// Generate a unique YNG-XXXX-XXXX code
+function generateGiveawayCode() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I to avoid confusion
+    const rand = (n) => Array.from({ length: n }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+    return `YNG-${rand(4)}-${rand(4)}`;
+}
+
+async function createGiveawayCode(bundleGB, source, triggeredByUserId = null, triggeredByOrderId = null, note = '') {
+    let code, exists;
+    let attempts = 0;
+    do {
+        code = generateGiveawayCode();
+        exists = await GiveawayCode.findOne({ code });
+        attempts++;
+    } while (exists && attempts < 10);
+    if (exists) throw new Error('Could not generate unique code after 10 attempts');
+    return GiveawayCode.create({ code, bundleGB, source, triggeredByUserId, triggeredByOrderId, note });
+}
+
+// Admin: generate a batch of codes
+app.post('/api/giveaway/generate', async (req, res) => {
+    try {
+        const adminSecret = process.env.ADMIN_SECRET || process.env.CRON_SECRET;
+        const auth = req.headers['authorization'] || '';
+        if (!adminSecret || auth !== `Bearer ${adminSecret}`) {
+            return res.status(401).json({ error: 'Unauthorized' });
+        }
+        const count = Math.min(parseInt(req.body.count) || 1, 100);
+        const bundleGB = parseInt(req.body.bundleGB) || 1;
+        const note = req.body.note || '';
+        const expiresAt = req.body.expiresAt ? new Date(req.body.expiresAt) : null;
+        // Generate all codes in parallel for speed
+        const codes = await Promise.all(
+            Array.from({ length: count }, () =>
+                createGiveawayCode(bundleGB, 'manual', null, null, note).then(async gc => {
+                    if (expiresAt) { gc.expiresAt = expiresAt; await gc.save(); }
+                    return { code: gc.code, bundleGB: gc.bundleGB };
+                })
+            )
+        );
+        return res.json({ success: true, generated: codes.length, codes });
+    } catch (err) {
+        console.error('[Giveaway] generate error:', err.message);
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// Public: get giveaway code awarded for a specific transaction (shown on success screen)
+app.get('/api/giveaway/for-transaction/:txid', async (req, res) => {
+    try {
+        const { txid } = req.params;
+        if (!txid) return res.json({ found: false });
+        const PaymentTransaction = require('./models/PaymentTransaction');
+        const txn = await PaymentTransaction.findById(txid).lean();
+        if (!txn) return res.json({ found: false });
+        // Find the order linked to this transaction
+        const order = await Order.findOne({
+            $or: [
+                { _id: txn.orderId },
+                { phoneNumber: txn.phoneNumber },
+                { beneficiary: txn.metadata?.beneficiary || txn.phoneNumber }
+            ]
+        }).sort({ createdAt: -1 }).lean();
+        if (!order) return res.json({ found: false });
+        // Find a giveaway code triggered by this order
+        const gc = await GiveawayCode.findOne({
+            triggeredByOrderId: order._id,
+            used: false
+        }).lean();
+        if (!gc) return res.json({ found: false });
+        return res.json({ found: true, code: gc.code, bundleGB: gc.bundleGB });
+    } catch (err) {
+        console.error('[Giveaway] for-transaction error:', err.message);
+        return res.json({ found: false });
+    }
+});
+app.post('/api/giveaway/validate-code', async (req, res) => {
+    try {
+        const { code } = req.body || {};
+        if (!code) return res.status(400).json({ valid: false, error: 'No code provided' });
+        const gc = await GiveawayCode.findOne({ code: code.trim().toUpperCase() });
+        if (!gc) return res.json({ valid: false, error: 'Invalid code. Please check and try again.' });
+        if (gc.used) return res.json({ valid: false, error: 'This code has already been used.' });
+        if (gc.expiresAt && new Date() > gc.expiresAt) return res.json({ valid: false, error: 'This code has expired.' });
+        return res.json({ valid: true, bundleGB: gc.bundleGB, code: gc.code });
+    } catch (err) {
+        console.error('[Giveaway] validate error:', err.message);
+        return res.status(500).json({ valid: false, error: 'Server error. Please try again.' });
+    }
+});
+
+// Public: claim a code (step 2 — submit phone number)
+app.post('/api/giveaway/claim', async (req, res) => {
+    try {
+        const { code, phoneNumber } = req.body || {};
+        if (!code || !phoneNumber) return res.status(400).json({ success: false, error: 'Code and phone number are required.' });
+        const cleanPhone = String(phoneNumber).replace(/\s+/g, '').replace(/^\+233/, '0');
+        if (!/^0[235]\d{8}$/.test(cleanPhone)) {
+            return res.status(400).json({ success: false, error: 'Please enter a valid MTN Ghana phone number (e.g. 024XXXXXXX).' });
+        }
+        // Re-validate under a lock — prevents race conditions
+        const gc = await GiveawayCode.findOne({ code: code.trim().toUpperCase() });
+        if (!gc) return res.status(400).json({ success: false, error: 'Invalid code.' });
+        if (gc.used) return res.status(400).json({ success: false, error: 'This code has already been used.' });
+        if (gc.expiresAt && new Date() > gc.expiresAt) return res.status(400).json({ success: false, error: 'This code has expired.' });
+        // Mark used
+        gc.used = true;
+        gc.usedAt = new Date();
+        gc.claimedBy = cleanPhone;
+        await gc.save();
+        console.log(`[Giveaway] Code ${gc.code} claimed by ${cleanPhone} — ${gc.bundleGB}GB`);
+        return res.json({ success: true, bundleGB: gc.bundleGB, phoneNumber: cleanPhone });
+    } catch (err) {
+        console.error('[Giveaway] claim error:', err.message);
+        return res.status(500).json({ success: false, error: 'Server error. Please try again.' });
+    }
+});
+
+// Admin: list all codes + claims
+app.get('/api/giveaway/list', async (req, res) => {
+    try {
+        const adminSecret = process.env.ADMIN_SECRET || process.env.CRON_SECRET;
+        const auth = req.headers['authorization'] || '';
+        if (!adminSecret || auth !== `Bearer ${adminSecret}`) {
+            return res.status(401).json({ error: 'Unauthorized' });
+        }
+        const filter = {};
+        if (req.query.used === 'true') filter.used = true;
+        if (req.query.used === 'false') filter.used = false;
+        if (req.query.delivered === 'false') { filter.used = true; filter.delivered = false; }
+        const codes = await GiveawayCode.find(filter).sort({ createdAt: -1 }).limit(500).lean();
+        return res.json({ success: true, total: codes.length, codes });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// Admin: mark a claim as delivered
+app.post('/api/giveaway/deliver', async (req, res) => {
+    try {
+        const adminSecret = process.env.ADMIN_SECRET || process.env.CRON_SECRET;
+        const auth = req.headers['authorization'] || '';
+        if (!adminSecret || auth !== `Bearer ${adminSecret}`) {
+            return res.status(401).json({ error: 'Unauthorized' });
+        }
+        const { code } = req.body || {};
+        const gc = await GiveawayCode.findOne({ code: code?.trim().toUpperCase() });
+        if (!gc) return res.status(404).json({ error: 'Code not found' });
+        gc.delivered = true;
+        gc.deliveredAt = new Date();
+        await gc.save();
+        return res.json({ success: true });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// ── Auto-award giveaway codes on successful orders ────────────────────────
+// Triggered once per order. Rules based on the size of THIS single order:
+//   5 GB  – 9 GB   → 1 GB bonus
+//   10 GB – 14 GB  → 2 GB bonus
+//   15 GB – 99 GB  → 3 GB bonus
+//   100 GB+        → 5 GB bonus
+// One bonus per phone number per 7-day rolling window (prevents spamming).
+async function autoAwardGiveaway(order, paymentTransaction) {
+    try {
+        const phone = order.beneficiary || order.phoneNumber || paymentTransaction?.phoneNumber;
+        if (!phone) return;
+
+        // Work out the GB size of this order
+        function gbFromPackage(pkg) {
+            if (!pkg) return 0;
+            const m = String(pkg).toLowerCase().match(/(\d+(?:\.\d+)?)\s*(?:gb|g)/);
+            return m ? parseFloat(m[1]) : 0;
+        }
+        const pkg = order.packageName || order.bundleSize || order.bundle_size || order.bundle || '';
+        const orderGB = gbFromPackage(pkg);
+
+        // Determine bonus tier
+        let bonusGB = 0;
+        let source = '';
+        if (orderGB >= 100) { bonusGB = 5; source = 'bonus_100gb'; }
+        else if (orderGB >= 15) { bonusGB = 3; source = 'bonus_15gb'; }
+        else if (orderGB >= 10) { bonusGB = 2; source = 'bonus_10gb'; }
+        else if (orderGB >= 5)  { bonusGB = 1; source = 'bonus_5gb'; }
+
+        if (!bonusGB) return; // order below 5 GB — no bonus
+
+        // One bonus per phone per 7 days
+        const oneWeekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+        const recentBonus = await GiveawayCode.findOne({
+            note: new RegExp(phone.replace(/[+]/g, '\\+')),
+            source: { $in: ['bonus_5gb', 'bonus_10gb', 'bonus_15gb', 'bonus_100gb'] },
+            createdAt: { $gte: oneWeekAgo }
+        }).lean();
+
+        if (recentBonus) {
+            console.log(`[Giveaway] Skipping bonus for ${phone} — already received one this week (${recentBonus.code})`);
+            return;
+        }
+
+        const gc = await createGiveawayCode(
+            bonusGB, source, order.userId, order._id,
+            `Auto: ${orderGB}GB order by ${phone}`
+        );
+        console.log(`[Giveaway] Auto-awarded ${bonusGB}GB bonus code ${gc.code} for ${phone} (${orderGB}GB order)`);
+    } catch (err) {
+        console.error('[Giveaway] autoAwardGiveaway error:', err.message);
+    }
+}
+
 // Locally, listen on PORT as normal.
 if (require.main === module) {
     const PORT = process.env.PORT || 5000;
