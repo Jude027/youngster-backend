@@ -7892,13 +7892,8 @@ async function createGiveawayCode(bundleGB, source, triggeredByUserId = null, tr
 }
 
 // Admin: generate a batch of codes
-app.post('/api/giveaway/generate', async (req, res) => {
+app.post('/api/giveaway/generate', auth, admin, async (req, res) => {
     try {
-        const adminSecret = process.env.ADMIN_SECRET || process.env.CRON_SECRET;
-        const auth = req.headers['authorization'] || '';
-        if (!adminSecret || auth !== `Bearer ${adminSecret}`) {
-            return res.status(401).json({ error: 'Unauthorized' });
-        }
         const count = Math.min(parseInt(req.body.count) || 1, 100);
         const bundleGB = parseInt(req.body.bundleGB) || 1;
         const note = req.body.note || '';
@@ -7991,13 +7986,8 @@ app.post('/api/giveaway/claim', async (req, res) => {
 });
 
 // Admin: list all codes + claims
-app.get('/api/giveaway/list', async (req, res) => {
+app.get('/api/giveaway/list', auth, admin, async (req, res) => {
     try {
-        const adminSecret = process.env.ADMIN_SECRET || process.env.CRON_SECRET;
-        const auth = req.headers['authorization'] || '';
-        if (!adminSecret || auth !== `Bearer ${adminSecret}`) {
-            return res.status(401).json({ error: 'Unauthorized' });
-        }
         const filter = {};
         if (req.query.used === 'true') filter.used = true;
         if (req.query.used === 'false') filter.used = false;
@@ -8010,13 +8000,8 @@ app.get('/api/giveaway/list', async (req, res) => {
 });
 
 // Admin: mark a claim as delivered
-app.post('/api/giveaway/deliver', async (req, res) => {
+app.post('/api/giveaway/deliver', auth, admin, async (req, res) => {
     try {
-        const adminSecret = process.env.ADMIN_SECRET || process.env.CRON_SECRET;
-        const auth = req.headers['authorization'] || '';
-        if (!adminSecret || auth !== `Bearer ${adminSecret}`) {
-            return res.status(401).json({ error: 'Unauthorized' });
-        }
         const { code } = req.body || {};
         const gc = await GiveawayCode.findOne({ code: code?.trim().toUpperCase() });
         if (!gc) return res.status(404).json({ error: 'Code not found' });
