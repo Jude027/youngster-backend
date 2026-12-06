@@ -7898,7 +7898,6 @@ app.post('/api/giveaway/generate', auth, admin, async (req, res) => {
         const bundleGB = parseInt(req.body.bundleGB) || 1;
         const note = req.body.note || '';
         const expiresAt = req.body.expiresAt ? new Date(req.body.expiresAt) : null;
-        // Generate all codes in parallel for speed
         const codes = await Promise.all(
             Array.from({ length: count }, () =>
                 createGiveawayCode(bundleGB, 'manual', null, null, note).then(async gc => {
@@ -7966,6 +7965,11 @@ app.post('/api/giveaway/claim', async (req, res) => {
         const cleanPhone = String(phoneNumber).replace(/\s+/g, '').replace(/^\+233/, '0');
         if (!/^0[235]\d{8}$/.test(cleanPhone)) {
             return res.status(400).json({ success: false, error: 'Please enter a valid MTN Ghana phone number (e.g. 024XXXXXXX).' });
+        }
+        // One claim per phone number ever
+        const alreadyClaimed = await GiveawayCode.findOne({ claimedBy: cleanPhone });
+        if (alreadyClaimed) {
+            return res.status(400).json({ success: false, error: 'This phone number has already claimed a giveaway. Only one claim is allowed per person.' });
         }
         // Re-validate under a lock — prevents race conditions
         const gc = await GiveawayCode.findOne({ code: code.trim().toUpperCase() });
