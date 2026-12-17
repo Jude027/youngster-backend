@@ -7990,6 +7990,38 @@ app.post('/api/giveaway/claim', async (req, res) => {
 });
 
 // Admin: list all codes + claims
+// Agent eligibility check — 3+ orders today before 6 PM
+app.get('/api/giveaway/eligibility', auth, async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const now = new Date();
+        const startOfDay = new Date(now);
+        startOfDay.setHours(0, 0, 0, 0);
+        const endOfDay = new Date(now);
+        endOfDay.setHours(23, 59, 59, 999);
+
+        const ordersToday = await Order.countDocuments({
+            userId,
+            createdAt: { $gte: startOfDay, $lte: endOfDay },
+            status: { $in: ['Completed', 'Processing', 'complete'] }
+        });
+
+        const eligible = ordersToday >= 3;
+        const ordersNeeded = Math.max(0, 3 - ordersToday);
+        const progressPct = Math.min(100, Math.floor((ordersToday / 3) * 100));
+
+        return res.json({
+            eligible,
+            ordersToday,
+            ordersNeeded,
+            progressPct
+        });
+    } catch (err) {
+        console.error('[Giveaway] eligibility error:', err.message);
+        return res.status(500).json({ eligible: false, error: 'Could not check eligibility.' });
+    }
+});
+
 app.get('/api/giveaway/list', auth, admin, async (req, res) => {
     try {
         const filter = {};
@@ -8019,54 +8051,114 @@ app.post('/api/giveaway/deliver', auth, admin, async (req, res) => {
 });
 
 // ── Auto-award giveaway codes on successful orders ────────────────────────
-// Triggered once per order. Rules based on the size of THIS single order:
-//   5 GB  – 9 GB   → 1 GB bonus
-//   10 GB – 14 GB  → 2 GB bonus
-//   15 GB – 99 GB  → 3 GB bonus
-//   100 GB+        → 5 GB bonus
-// One bonus per phone number per 7-day rolling window (prevents spamming).
+// New tier rules (single order triggers bonus, one per phone per window):
+//   5–15 GB  bought TWICE in 7 days    → 1 GB bonus
+//   20–50 GB bought 3+ times in 28 days → 2 GB bonus
+//   60–100 GB within 60 days            → 3 GB bonus
+//   100 GB+  within 150 days            → 5 GB bonus
 async function autoAwardGiveaway(order, paymentTransaction) {
     try {
         const phone = order.beneficiary || order.phoneNumber || paymentTransaction?.phoneNumber;
         if (!phone) return;
 
-        // Work out the GB size of this order
         function gbFromPackage(pkg) {
             if (!pkg) return 0;
             const m = String(pkg).toLowerCase().match(/(\d+(?:\.\d+)?)\s*(?:gb|g)/);
             return m ? parseFloat(m[1]) : 0;
         }
+
         const pkg = order.packageName || order.bundleSize || order.bundle_size || order.bundle || '';
         const orderGB = gbFromPackage(pkg);
+        if (orderGB < 5) return; // below minimum threshold
 
-        // Determine bonus tier
-        let bonusGB = 0;
-        let source = '';
-        if (orderGB >= 100) { bonusGB = 5; source = 'bonus_100gb'; }
-        else if (orderGB >= 15) { bonusGB = 3; source = 'bonus_15gb'; }
-        else if (orderGB >= 10) { bonusGB = 2; source = 'bonus_10gb'; }
-        else if (orderGB >= 5)  { bonusGB = 1; source = 'bonus_5gb'; }
+        // Look up recent orders for this phone number to check frequency
+        const phoneRegex = new RegExp(phone.replace(/[+]/g, '\\+'));
 
-        if (!bonusGB) return; // order below 5 GB — no bonus
-
-        // One bonus per phone per 7 days
-        const oneWeekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-        const recentBonus = await GiveawayCode.findOne({
-            note: new RegExp(phone.replace(/[+]/g, '\\+')),
-            source: { $in: ['bonus_5gb', 'bonus_10gb', 'bonus_15gb', 'bonus_100gb'] },
-            createdAt: { $gte: oneWeekAgo }
-        }).lean();
-
-        if (recentBonus) {
-            console.log(`[Giveaway] Skipping bonus for ${phone} — already received one this week (${recentBonus.code})`);
+        // ── Tier: 100 GB+ within 150 days → 5 GB ────────────────────────
+        if (orderGB >= 100) {
+            const since = new Date(Date.now() - 150 * 24 * 60 * 60 * 1000);
+            const recent = await GiveawayCode.findOne({
+                note: phoneRegex,
+                source: 'bonus_100gb',
+                createdAt: { $gte: since }
+            }).lean();
+            if (!recent) {
+                const gc = await createGiveawayCode(5, 'bonus_100gb', order.userId, order._id,
+                    `Auto: 100GB+ order by ${phone}`);
+                console.log(`[Giveaway] 5GB bonus → ${phone} (${orderGB}GB order)`);
+            }
             return;
         }
 
-        const gc = await createGiveawayCode(
-            bonusGB, source, order.userId, order._id,
-            `Auto: ${orderGB}GB order by ${phone}`
-        );
-        console.log(`[Giveaway] Auto-awarded ${bonusGB}GB bonus code ${gc.code} for ${phone} (${orderGB}GB order)`);
+        // ── Tier: 60–100 GB within 60 days → 3 GB ───────────────────────
+        if (orderGB >= 60) {
+            const since = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
+            const recent = await GiveawayCode.findOne({
+                note: phoneRegex,
+                source: 'bonus_60gb',
+                createdAt: { $gte: since }
+            }).lean();
+            if (!recent) {
+                const gc = await createGiveawayCode(3, 'bonus_60gb', order.userId, order._id,
+                    `Auto: 60-100GB order by ${phone}`);
+                console.log(`[Giveaway] 3GB bonus → ${phone} (${orderGB}GB order)`);
+            }
+            return;
+        }
+
+        // ── Tier: 20–50 GB — 3+ times in 28 days → 2 GB ─────────────────
+        if (orderGB >= 20) {
+            const since28 = new Date(Date.now() - 28 * 24 * 60 * 60 * 1000);
+            const recentBonus = await GiveawayCode.findOne({
+                note: phoneRegex,
+                source: 'bonus_20gb',
+                createdAt: { $gte: since28 }
+            }).lean();
+            if (!recentBonus) {
+                // Count qualifying orders in last 28 days
+                const recentOrders = await Order.find({
+                    $or: [{ beneficiary: phone }, { phoneNumber: phone }],
+                    status: { $in: ['Completed', 'Processing'] },
+                    createdAt: { $gte: since28 }
+                }).lean();
+                const qualCount = recentOrders.filter(o => {
+                    const gb = gbFromPackage(o.packageName || o.bundleSize || o.bundle_size);
+                    return gb >= 20 && gb < 60;
+                }).length;
+                if (qualCount >= 3) {
+                    const gc = await createGiveawayCode(2, 'bonus_20gb', order.userId, order._id,
+                        `Auto: 20-50GB x${qualCount} in 28d by ${phone}`);
+                    console.log(`[Giveaway] 2GB bonus → ${phone} (${qualCount} orders of 20-50GB)`);
+                }
+            }
+            return;
+        }
+
+        // ── Tier: 5–15 GB — twice in 7 days → 1 GB ──────────────────────
+        if (orderGB >= 5) {
+            const since7 = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+            const recentBonus = await GiveawayCode.findOne({
+                note: phoneRegex,
+                source: 'bonus_5gb',
+                createdAt: { $gte: since7 }
+            }).lean();
+            if (!recentBonus) {
+                const recentOrders = await Order.find({
+                    $or: [{ beneficiary: phone }, { phoneNumber: phone }],
+                    status: { $in: ['Completed', 'Processing'] },
+                    createdAt: { $gte: since7 }
+                }).lean();
+                const qualCount = recentOrders.filter(o => {
+                    const gb = gbFromPackage(o.packageName || o.bundleSize || o.bundle_size);
+                    return gb >= 5 && gb <= 15;
+                }).length;
+                if (qualCount >= 2) {
+                    const gc = await createGiveawayCode(1, 'bonus_5gb', order.userId, order._id,
+                        `Auto: 5-15GB x${qualCount} in 7d by ${phone}`);
+                    console.log(`[Giveaway] 1GB bonus → ${phone} (${qualCount} orders of 5-15GB)`);
+                }
+            }
+        }
     } catch (err) {
         console.error('[Giveaway] autoAwardGiveaway error:', err.message);
     }
