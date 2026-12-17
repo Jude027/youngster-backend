@@ -7942,8 +7942,45 @@ app.get('/api/giveaway/for-transaction/:txid', async (req, res) => {
         return res.json({ found: false });
     }
 });
+// ── Giveaway global on/off toggle (admin-controlled) ─────────────────────────
+let _giveawayEnabled = true;
+
+(async function loadGiveawayState() {
+    try {
+        const doc = await StoreSettings.findOne({ storeSlug: '__giveaway_global__' }).lean();
+        if (doc && typeof doc.giveawayEnabled === 'boolean') {
+            _giveawayEnabled = doc.giveawayEnabled;
+            console.log(`[Giveaway] Loaded state: ${_giveawayEnabled ? 'enabled' : 'disabled'}`);
+        }
+    } catch (e) { /* use default on */ }
+})();
+
+// Public: check if giveaway is currently enabled
+app.get('/api/giveaway/status', async (req, res) => {
+    return res.json({ enabled: _giveawayEnabled });
+});
+
+// Admin: enable or disable the giveaway page
+app.post('/api/giveaway/toggle', auth, admin, async (req, res) => {
+    try {
+        const { enabled } = req.body;
+        if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false' });
+        _giveawayEnabled = enabled;
+        await StoreSettings.findOneAndUpdate(
+            { storeSlug: '__giveaway_global__' },
+            { $set: { giveawayEnabled: enabled } },
+            { upsert: true, new: true }
+        );
+        console.log(`[Giveaway] Admin ${enabled ? 'enabled' : 'disabled'} giveaway page`);
+        return res.json({ success: true, enabled });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
 app.post('/api/giveaway/validate-code', async (req, res) => {
     try {
+        if (!_giveawayEnabled) return res.json({ valid: false, error: 'Giveaway is currently unavailable. Check back later.' });
         const { code } = req.body || {};
         if (!code) return res.status(400).json({ valid: false, error: 'No code provided' });
         const gc = await GiveawayCode.findOne({ code: code.trim().toUpperCase() });
@@ -7966,10 +8003,15 @@ app.post('/api/giveaway/claim', async (req, res) => {
         if (!/^0[235]\d{8}$/.test(cleanPhone)) {
             return res.status(400).json({ success: false, error: 'Please enter a valid MTN Ghana phone number (e.g. 024XXXXXXX).' });
         }
-        // One claim per phone number ever
-        const alreadyClaimed = await GiveawayCode.findOne({ claimedBy: cleanPhone });
-        if (alreadyClaimed) {
-            return res.status(400).json({ success: false, error: 'This phone number has already claimed a giveaway. Only one claim is allowed per person.' });
+        // One claim per phone number PER DAY — resets at midnight
+        const startOfToday = new Date();
+        startOfToday.setHours(0, 0, 0, 0);
+        const alreadyClaimedToday = await GiveawayCode.findOne({
+            claimedBy: cleanPhone,
+            usedAt: { $gte: startOfToday }
+        });
+        if (alreadyClaimedToday) {
+            return res.status(400).json({ success: false, error: 'You have already claimed a giveaway today. Come back tomorrow for a new code!' });
         }
         // Re-validate under a lock — prevents race conditions
         const gc = await GiveawayCode.findOne({ code: code.trim().toUpperCase() });
