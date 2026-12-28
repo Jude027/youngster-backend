@@ -3246,11 +3246,92 @@ app.get('/api/base-prices', auth, async (req, res) => {
 app.post('/api/admin/base-prices/bulk', auth, admin, async (req, res) => {
     try {
         const { prices } = req.body;
-        await BasePrice.deleteMany({});
-        await BasePrice.insertMany(prices);
-        res.json({ message: 'Base prices saved successfully' });
+        if (!Array.isArray(prices) || prices.length === 0) {
+            return res.status(400).json({ message: 'prices must be a non-empty array' });
+        }
+        // Validate all entries before touching the DB — prevents partial wipes
+        for (const p of prices) {
+            if (!p.provider || !p.packageName || !p.clientType) {
+                return res.status(400).json({ message: `Invalid entry — provider, packageName and clientType are all required. Got: ${JSON.stringify(p)}` });
+            }
+            if (typeof p.price !== 'number' || !Number.isFinite(p.price) || p.price < 0) {
+                return res.status(400).json({ message: `Invalid price for ${p.packageName}: must be a non-negative number` });
+            }
+        }
+        // Use bulkWrite upsert — NEVER deleteMany first. This means a failed save
+        // leaves existing data intact instead of wiping everything.
+        const ops = prices.map(p => ({
+            updateOne: {
+                filter: { provider: p.provider, packageName: p.packageName, clientType: p.clientType },
+                update: { $set: { price: p.price, displayConfig: p.displayConfig || {} } },
+                upsert: true
+            }
+        }));
+        await BasePrice.bulkWrite(ops, { ordered: false });
+        res.json({ message: 'Base prices saved successfully', updated: prices.length });
     } catch (err) {
         res.status(500).json({ message: err.message });
+    }
+});
+
+// ── Admin: recover base prices from ReferralPrice.originalPrice ───────────────
+// When BasePrice data is lost, this reconstructs it from the originalPrice field
+// stored on each agent's ReferralPrice records. It groups by provider+packageName+clientType
+// and uses the most common originalPrice value across all agents for each package.
+app.post('/api/admin/base-prices/recover-from-referral', auth, admin, async (req, res) => {
+    try {
+        const allReferralPrices = await ReferralPrice.find(
+            { originalPrice: { $exists: true, $gt: 0 } },
+            { provider: 1, packageName: 1, clientType: 1, originalPrice: 1 }
+        ).lean();
+
+        if (!allReferralPrices.length) {
+            return res.status(404).json({ message: 'No referral price records with originalPrice found.' });
+        }
+
+        // Group by provider+packageName+clientType, collect all originalPrice values
+        const groups = {};
+        for (const rp of allReferralPrices) {
+            if (!rp.provider || !rp.packageName || !rp.clientType) continue;
+            const key = `${rp.provider}|||${rp.packageName}|||${rp.clientType}`;
+            if (!groups[key]) groups[key] = { provider: rp.provider, packageName: rp.packageName, clientType: rp.clientType, prices: [] };
+            groups[key].prices.push(rp.originalPrice);
+        }
+
+        // For each group pick the most frequently occurring price (mode)
+        // — guards against one agent having an outdated value
+        const toRestore = Object.values(groups).map(g => {
+            const freq = {};
+            g.prices.forEach(p => { freq[p] = (freq[p] || 0) + 1; });
+            const price = Number(Object.entries(freq).sort((a, b) => b[1] - a[1])[0][0]);
+            return { provider: g.provider, packageName: g.packageName, clientType: g.clientType, price };
+        }).filter(r => r.price > 0);
+
+        if (!toRestore.length) {
+            return res.status(404).json({ message: 'No valid prices found to recover.' });
+        }
+
+        // Upsert — only fills in missing records, never overwrites existing ones
+        const ops = toRestore.map(r => ({
+            updateOne: {
+                filter: { provider: r.provider, packageName: r.packageName, clientType: r.clientType },
+                update: { $setOnInsert: { price: r.price } },
+                upsert: true
+            }
+        }));
+        const result = await BasePrice.bulkWrite(ops, { ordered: false });
+
+        console.log(`[BasePriceRecovery] Restored: upserted=${result.upsertedCount}, matched=${result.matchedCount}`);
+        return res.json({
+            success: true,
+            recovered: result.upsertedCount,
+            alreadyExisted: result.matchedCount,
+            total: toRestore.length,
+            message: `Recovery complete: ${result.upsertedCount} prices restored, ${result.matchedCount} already existed.`
+        });
+    } catch (err) {
+        console.error('[BasePriceRecovery] error:', err.message);
+        return res.status(500).json({ message: err.message });
     }
 });
 
