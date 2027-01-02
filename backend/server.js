@@ -2831,20 +2831,35 @@ app.get('/api/referral-prices', auth, async (req, res) => {
 app.post('/api/referral-prices/bulk', auth, async (req, res) => {
     try {
         const { prices } = req.body;
-        await ReferralPrice.deleteMany({ userId: req.user.id });
-        const newPrices = prices.map(p => ({ ...p, userId: req.user.id }));
-        const inserted = await ReferralPrice.insertMany(newPrices);
+        if (!Array.isArray(prices)) return res.status(400).json({ message: 'prices must be an array' });
 
-        // Sync provider names into the Provider collection so dashboard cards
-        // use the exact same name as stored in ReferralPrice — prevents mismatch
-        // where the card passes "Results_checker" but DB has "Results_checkers".
-        const providerNames = [...new Set(newPrices.map(p => p.provider).filter(Boolean))];
-        for (const name of providerNames) {
-            await Provider.findOneAndUpdate(
-                { name },
-                { $setOnInsert: { name } },
-                { upsert: true }
-            );
+        // Delete all existing prices for this user first, then insert the new set.
+        // We use a transaction-like approach: delete only AFTER validating all entries.
+        for (const p of prices) {
+            if (!p.provider || !p.packageName || !p.clientType) {
+                return res.status(400).json({ message: `Invalid entry: provider, packageName and clientType required` });
+            }
+            if (typeof p.price !== 'number' || p.price <= 0) {
+                return res.status(400).json({ message: `Invalid price for ${p.packageName}: must be a positive number` });
+            }
+        }
+
+        await ReferralPrice.deleteMany({ userId: req.user.id });
+
+        let inserted = [];
+        if (prices.length > 0) {
+            const newPrices = prices.map(p => ({ ...p, userId: req.user.id }));
+            inserted = await ReferralPrice.insertMany(newPrices, { ordered: false });
+
+            // Sync provider names into the Provider collection
+            const providerNames = [...new Set(newPrices.map(p => p.provider).filter(Boolean))];
+            for (const name of providerNames) {
+                await Provider.findOneAndUpdate(
+                    { name },
+                    { $setOnInsert: { name } },
+                    { upsert: true }
+                );
+            }
         }
 
         res.json(inserted);
@@ -8035,6 +8050,71 @@ let _giveawayEnabled = true;
         }
     } catch (e) { /* use default on */ }
 })();
+
+// Django→Render: count today's completed orders for an agent by phone/email
+// Used by the Django giveaway page to combine order counts from both platforms.
+app.get('/api/agent-orders-today', async (req, res) => {
+    try {
+        const { phone, email, date, secret } = req.query;
+        const expectedSecret = process.env.SELLER_SYNC_SECRET || '';
+        if (!expectedSecret || secret !== expectedSecret) {
+            return res.status(401).json({ error: 'Unauthorized' });
+        }
+        if (!phone && !email) return res.json({ count: 0 });
+
+        // Find the user by phone or email
+        const userQuery = [];
+        if (phone) userQuery.push({ phone: phone.replace(/\D/g, '') });
+        if (phone) userQuery.push({ phone: '0' + phone.replace(/^233/, '').replace(/\D/g, '') });
+        if (email) userQuery.push({ email: email.toLowerCase() });
+        const user = await User.findOne({ $or: userQuery }).lean();
+        if (!user) return res.json({ count: 0 });
+
+        // Count today's orders
+        const targetDate = date ? new Date(date) : new Date();
+        const startOfDay = new Date(targetDate);
+        startOfDay.setHours(0, 0, 0, 0);
+        const endOfDay = new Date(targetDate);
+        endOfDay.setHours(23, 59, 59, 999);
+
+        const count = await Order.countDocuments({
+            userId: user._id,
+            createdAt: { $gte: startOfDay, $lte: endOfDay },
+            status: { $in: ['Completed', 'Processing', 'complete'] }
+        });
+        return res.json({ count });
+    } catch (err) {
+        console.error('[agent-orders-today]', err.message);
+        return res.json({ count: 0 });
+    }
+});
+
+// Public: check guest eligibility — 1+ order today by guestSessionId
+app.get('/api/giveaway/guest-eligibility', async (req, res) => {
+    try {
+        const { guestSessionId, store } = req.query;
+        if (!guestSessionId || !store) {
+            return res.json({ eligible: false, ordersToday: 0, ordersNeeded: 1, progressPct: 0 });
+        }
+        const startOfToday = new Date();
+        startOfToday.setHours(0, 0, 0, 0);
+        const ordersToday = await Order.countDocuments({
+            guestSessionId,
+            storeSlug: store,
+            createdAt: { $gte: startOfToday },
+            status: { $in: ['Completed', 'Processing', 'complete'] }
+        });
+        const eligible = ordersToday >= 1;
+        return res.json({
+            eligible,
+            ordersToday,
+            ordersNeeded: Math.max(0, 1 - ordersToday),
+            progressPct: Math.min(100, ordersToday * 100)
+        });
+    } catch (err) {
+        return res.json({ eligible: false, ordersToday: 0, ordersNeeded: 1, progressPct: 0 });
+    }
+});
 
 // Public: check if giveaway is currently enabled
 app.get('/api/giveaway/status', async (req, res) => {
